@@ -40,7 +40,6 @@ python3 -m pip install -U 'git+https://github.com/mmguero/cleanvid'
 * Python 3
 * [FFmpeg](https://www.ffmpeg.org)
 * [babelfish](https://github.com/Diaoul/babelfish)
-* [delegator.py](https://github.com/kennethreitz/delegator.py)
 * [pysrt](https://github.com/byroot/pysrt)
 * [subliminal](https://github.com/Diaoul/subliminal)
 

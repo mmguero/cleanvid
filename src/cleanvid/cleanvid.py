@@ -11,7 +11,9 @@ import shutil
 import sys
 import re
 import pysrt
-import delegator
+import shlex
+import subprocess
+import tempfile
 from datetime import datetime
 from subliminal import *
 from babelfish import Language
@@ -40,14 +42,34 @@ def pairwise(iterable):
     return zip(a, b)
 
 
+# above this many characters, the audio filtergraph is passed to ffmpeg in a file instead of on the
+# command line (Windows caps the entire command line at 32,767 characters, Linux caps one argument at 128 KiB)
+FILTER_COMPLEX_INLINE_MAX = 8192
+
+
+######## RunProcess ###########################################################
+# run a command given as an argument list (no shell, so no quoting of file names is needed)
+def RunProcess(args, cwd=None):
+    return subprocess.run(args, capture_output=True, text=True, encoding='utf-8', errors='replace', cwd=cwd)
+
+
+######## FFmpegFilterComplexFileOption ##########################################
+# the option for reading a complex filtergraph from a file: -filter_complex_script was deprecated in
+# ffmpeg 7.1 in favor of the generic "-/<option> <file>" syntax
+def FFmpegFilterComplexFileOption():
+    helpResult = RunProcess(['ffmpeg', '-hide_banner', '-h', 'full'])
+    return '-filter_complex_script' if '-filter_complex_script' in helpResult.stdout else '-/filter_complex'
+
+
 ######## GetFormatAndStreamInfo ###############################################
 def GetFormatAndStreamInfo(vidFileSpec):
     result = None
     if os.path.isfile(vidFileSpec):
-        ffprobeCmd = "ffprobe -loglevel quiet -print_format json -show_format -show_streams \"" + vidFileSpec + "\""
-        ffprobeResult = delegator.run(ffprobeCmd, block=True)
-        if ffprobeResult.return_code == 0:
-            result = json.loads(ffprobeResult.out)
+        ffprobeResult = RunProcess(
+            ['ffprobe', '-loglevel', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', vidFileSpec]
+        )
+        if ffprobeResult.returncode == 0:
+            result = json.loads(ffprobeResult.stdout)
     return result
 
 
@@ -55,14 +77,22 @@ def GetFormatAndStreamInfo(vidFileSpec):
 def GetAudioStreamsInfo(vidFileSpec):
     result = None
     if os.path.isfile(vidFileSpec):
-        ffprobeCmd = (
-            "ffprobe -loglevel quiet -select_streams a -show_entries stream=index,codec_name,sample_rate,channel_layout:stream_tags=language -of json \""
-            + vidFileSpec
-            + "\""
+        ffprobeResult = RunProcess(
+            [
+                'ffprobe',
+                '-loglevel',
+                'quiet',
+                '-select_streams',
+                'a',
+                '-show_entries',
+                'stream=index,codec_name,sample_rate,channels,channel_layout:stream_tags=language',
+                '-of',
+                'json',
+                vidFileSpec,
+            ]
         )
-        ffprobeResult = delegator.run(ffprobeCmd, block=True)
-        if ffprobeResult.return_code == 0:
-            result = json.loads(ffprobeResult.out)
+        if ffprobeResult.returncode == 0:
+            result = json.loads(ffprobeResult.stdout)
     return result
 
 
@@ -70,13 +100,21 @@ def GetAudioStreamsInfo(vidFileSpec):
 def GetStreamSubtitleMap(vidFileSpec):
     result = None
     if os.path.isfile(vidFileSpec):
-        ffprobeCmd = (
-            "ffprobe -loglevel quiet -select_streams s -show_entries stream=index:stream_tags=language -of csv=p=0 \""
-            + vidFileSpec
-            + "\""
+        ffprobeResult = RunProcess(
+            [
+                'ffprobe',
+                '-loglevel',
+                'quiet',
+                '-select_streams',
+                's',
+                '-show_entries',
+                'stream=index:stream_tags=language',
+                '-of',
+                'csv=p=0',
+                vidFileSpec,
+            ]
         )
-        ffprobeResult = delegator.run(ffprobeCmd, block=True)
-        if ffprobeResult.return_code == 0:
+        if ffprobeResult.returncode == 0:
             # e.g. for ara and chi, "-map 0:5 -map 0:7" or "-map 0:s:3 -map 0:s:5"
             # 2,eng
             # 3,eng
@@ -86,30 +124,28 @@ def GetStreamSubtitleMap(vidFileSpec):
             # 7,chi
             # 8,cze
             # 9,dan
+            # 10          <- no language tag
             result = OrderedDict()
-            for l in [x.split(',') for x in ffprobeResult.out.split()]:
-                result[int(l[0])] = l[1]
+            for l in [x.strip().split(',', 1) for x in ffprobeResult.stdout.splitlines() if x.strip()]:
+                result[int(l[0])] = l[1] if len(l) > 1 else ''
     return result
 
 
-######## HasAudioMoreThanStereo ###############################################
-def HasAudioMoreThanStereo(vidFileSpec):
-    result = False
-    if os.path.isfile(vidFileSpec):
-        ffprobeCmd = (
-            "ffprobe -loglevel quiet -select_streams a -show_entries stream=channels -of csv=p=0 \""
-            + vidFileSpec
-            + "\""
-        )
-        ffprobeResult = delegator.run(ffprobeCmd, block=True)
-        if ffprobeResult.return_code == 0:
-            result = any(
-                [
-                    x
-                    for x in [int(''.join([z for z in y if z.isdigit()])) for y in list(set(ffprobeResult.out.split()))]
-                    if x > 2
-                ]
-            )
+######## QualifyAudioParams ###################################################
+# Scope the per-stream audio options in an ffmpeg parameter string to a single
+# output audio stream, so they don't also land on passthrough audio tracks.
+#   "-c:a aac -ab 224k -ar 44100" -> "-c:a:0 aac -b:a:0 224k -ar:a:0 44100"
+# Codec-private options with no stream specifier (e.g. "-vbr 4") are left as-is;
+# ffmpeg only applies those to streams that are being encoded.
+def QualifyAudioParams(params, outAudioIdx=0):
+    # aliases that can't take a stream specifier -> their specifier-capable equivalents
+    result = re.sub(r'(?<!\S)-acodec(?=\s|$)', '-c:a', params)
+    result = re.sub(r'(?<!\S)-ab(?=\s|$)', '-b:a', result)
+    result = re.sub(r'(?<!\S)-aq(?=\s|$)', '-q:a', result)
+    # audio-only options with no specifier (-ar, -ac)
+    result = re.sub(r'(?<!\S)(-a[rc])(?=\s|$)', rf'\1:a:{outAudioIdx}', result)
+    # anything specified as ":a" (-c:a, -b:a, -q:a, -profile:a, -ar:a, ...)
+    result = re.sub(r'(?<!\S)(-\w+:a)(?=\s|$)', rf'\1:{outAudioIdx}', result)
     return result
 
 
@@ -134,15 +170,22 @@ def ExtractSubtitles(vidFileSpec, srtLanguage):
     ):
         subFileParts = os.path.splitext(vidFileSpec)
         subFileSpec = subFileParts[0] + "." + srtLanguage + ".srt"
-        ffmpegCmd = (
-            "ffmpeg -hide_banner -nostats -loglevel error -y -i \""
-            + vidFileSpec
-            + f"\" -map 0:{stream} \""
-            + subFileSpec
-            + "\""
+        ffmpegResult = RunProcess(
+            [
+                'ffmpeg',
+                '-hide_banner',
+                '-nostats',
+                '-loglevel',
+                'error',
+                '-y',
+                '-i',
+                vidFileSpec,
+                '-map',
+                f'0:{stream}',
+                subFileSpec,
+            ]
         )
-        ffmpegResult = delegator.run(ffmpegCmd, block=True)
-        if (ffmpegResult.return_code != 0) or (not os.path.isfile(subFileSpec)):
+        if (ffmpegResult.returncode != 0) or (not os.path.isfile(subFileSpec)):
             subFileSpec = ""
     return subFileSpec
 
@@ -161,7 +204,8 @@ def GetSubtitles(vidFileSpec, srtLanguage, offline=False):
                 if not os.path.isfile(subFileSpec):
                     video = Video.fromname(vidFileSpec)
                     bestSubtitles = download_best_subtitles([video], {Language(srtLanguage)})
-                    savedSub = save_subtitles(video, [bestSubtitles[video][0]])
+                    if videoSubtitles := bestSubtitles.get(video):
+                        save_subtitles(video, [videoSubtitles[0]])
 
             if subFileSpec and (not os.path.isfile(subFileSpec)):
                 subFileSpec = ""
@@ -177,7 +221,7 @@ def UTF8Convert(fileSpec, universalEndline=True):
         raw = f.read()
 
     # Decode
-    raw = raw.decode(chardet.detect(raw)['encoding'])
+    raw = raw.decode(chardet.detect(raw)['encoding'] or 'utf-8', errors='replace')
 
     # Remove windows line endings
     if universalEndline:
@@ -269,12 +313,23 @@ class VidCleaner(object):
         else:
             raise IOError(errno.ENOENT, os.strerror(errno.ENOENT), iSwearsFileSpec)
 
+        self.swearsMap = CaselessDictionary({})
+        self.muteTimeList = []
+
         if (oVidFileSpec is not None) and (len(oVidFileSpec) > 0):
+            if os.path.exists(oVidFileSpec) and os.path.samefile(oVidFileSpec, self.inputVidFileSpec):
+                raise ValueError(f'Output video file {oVidFileSpec} is the same file as the input video')
             self.outputVidFileSpec = oVidFileSpec
             if os.path.isfile(self.outputVidFileSpec):
                 os.remove(self.outputVidFileSpec)
 
         if (oSubsFileSpec is not None) and (len(oSubsFileSpec) > 0):
+            if (
+                self.inputSubsFileSpec
+                and os.path.exists(oSubsFileSpec)
+                and os.path.samefile(oSubsFileSpec, self.inputSubsFileSpec)
+            ):
+                raise ValueError(f'Output subtitle file {oSubsFileSpec} is the same file as the input subtitles')
             self.cleanSubsFileSpec = oSubsFileSpec
             if os.path.isfile(self.cleanSubsFileSpec):
                 os.remove(self.cleanSubsFileSpec)
@@ -348,24 +403,34 @@ class VidCleaner(object):
             lines = [line.rstrip('\n') for line in f]
 
         for line in lines:
-            lineMap = line.split("|")
-            if len(lineMap) > 1:
-                self.swearsMap[lineMap[0]] = lineMap[1]
-            else:
-                self.swearsMap[lineMap[0]] = "*****"
+            lineMap = [x.strip() for x in line.split("|")]
+            # skip blank lines: an empty key would match the empty string at every word boundary
+            if lineMap[0]:
+                self.swearsMap[lineMap[0]] = lineMap[1] if len(lineMap) > 1 else "*****"
 
-        replacer = re.compile(r'\b(' + '|'.join(self.swearsMap.keys()) + r')\b', re.IGNORECASE)
+        # entries are literal words/phrases, not regular expressions
+        replacer = (
+            re.compile(r'\b(' + '|'.join(re.escape(x) for x in self.swearsMap.keys()) + r')\b', re.IGNORECASE)
+            if len(self.swearsMap) > 0
+            else None
+        )
 
         subs = pysrt.open(self.tmpSubsFileSpec)
+        # sort by time and renumber from 1: the logic below assumes chronological order, and some .srt files
+        # aren't (e.g., an ad appended at the end but timed at the start) or omit index numbers, which pysrt
+        # would otherwise write back out as "None" (ffmpeg won't read a subtitle file that starts that way)
+        subs.clean_indexes()
         newSubs = pysrt.SubRipFile()
         newTimestampPairs = []
 
         # append a dummy sub at the very end so that pairwise can peek and see nothing
+        # (integer start/end are milliseconds to pysrt; place it past the last sub's padded end)
+        dummyStart = max((sub.end.ordinal for sub in subs), default=0) + self.swearsPadMillisec + 1000
         subs.append(
             pysrt.SubRipItem(
                 index=len(subs) + 1,
-                start=(subs[-1].end.seconds if subs else 0) + 1,
-                end=(subs[-1].end.seconds if subs else 0) + 2,
+                start=dummyStart,
+                end=dummyStart + 1000,
                 text='Fin',
             )
         )
@@ -377,9 +442,11 @@ class VidCleaner(object):
         # then include the subtitle in the new set
         prevNaughtySub = None
         for sub, subPeek in pairwise(subs):
-            newText = replacer.sub(lambda x: self.swearsMap[x.group()], sub.text)
+            newText = replacer.sub(lambda x: self.swearsMap[x.group()], sub.text) if replacer else sub.text
             newTextPeek = (
-                replacer.sub(lambda x: self.swearsMap[x.group()], subPeek.text) if (subPeek is not None) else None
+                (replacer.sub(lambda x: self.swearsMap[x.group()], subPeek.text) if replacer else subPeek.text)
+                if (subPeek is not None)
+                else None
             )
             # this sub contains profanity, or
             if (
@@ -421,7 +488,7 @@ class VidCleaner(object):
                 if subScrubbed:
                     prevNaughtySub = sub
                     newTimes = [
-                        pysrt.SubRipTime.from_ordinal(sub.start.ordinal - self.swearsPadMillisec).to_time(),
+                        pysrt.SubRipTime.from_ordinal(max(0, sub.start.ordinal - self.swearsPadMillisec)).to_time(),
                         pysrt.SubRipTime.from_ordinal(sub.end.ordinal + self.swearsPadMillisec).to_time(),
                     ]
                 else:
@@ -433,6 +500,8 @@ class VidCleaner(object):
                     newSubs.append(sub)
                 prevNaughtySub = None
 
+        # renumber from 1 (when not writing full subs, the kept items' original indexes have gaps)
+        newSubs.clean_indexes()
         newSubs.save(self.cleanSubsFileSpec)
         if self.jsonDumpList is not None:
             with open(self.jsonFileSpec, "w") as f:
@@ -505,7 +574,7 @@ class VidCleaner(object):
                 + ":d=10ms"
             )
             if self.edl:
-                edlLines.append(f"{format(lineStart, '.1f')}\t{format(lineEnd, '.3f')}\t1")
+                edlLines.append(f"{format(lineStart, '.3f')}\t{format(lineEnd, '.3f')}\t1")
             if plexDict:
                 plexDict["markers"][self.plexAutoSkipId].append(
                     {"start": round(lineStart * 1000.0), "end": round(lineEnd * 1000.0), "mode": "volume"}
@@ -521,103 +590,171 @@ class VidCleaner(object):
                 indent=4,
             )
 
+    ######## SelectAudioStream ###################################################
+    # returns (list of audio stream info from ffprobe, position of the selected stream in that list)
+    def SelectAudioStream(self):
+        audioStreamOnlyIndex = 0
+        if audioStreams := (GetAudioStreamsInfo(self.inputVidFileSpec) or {}).get('streams', []):
+            if len(audioStreams) > 0:
+                if self.audioStreamIdx is None:
+                    if len(audioStreams) == 1:
+                        if 'index' in audioStreams[0]:
+                            self.audioStreamIdx = audioStreams[0]['index']
+                        else:
+                            raise ValueError(f'Could not determine audio stream index for {self.inputVidFileSpec}')
+                    else:
+                        raise ValueError(
+                            f'Multiple audio streams, specify audio stream index with --audio-stream-index'
+                        )
+                elif any(stream.get('index', -1) == self.audioStreamIdx for stream in audioStreams):
+                    audioStreamOnlyIndex = next(
+                        (i for i, stream in enumerate(audioStreams) if stream.get('index', -1) == self.audioStreamIdx),
+                        0,
+                    )
+                else:
+                    raise ValueError(f'Audio stream index {self.audioStreamIdx} is invalid for {self.inputVidFileSpec}')
+            else:
+                raise ValueError(f'No audio streams found in {self.inputVidFileSpec}')
+        else:
+            raise ValueError(f'Could not determine audio streams in {self.inputVidFileSpec}')
+        return audioStreams, audioStreamOnlyIndex
+
     ######## MultiplexCleanVideo ###################################################
     def MultiplexCleanVideo(self):
+        # audio filters for the selected audio stream: an optional downmix followed by the mute
+        # sections; neither applies in "subs only" or EDL mode. built as a local list so
+        # self.muteTimeList isn't modified.
+        audioStreams, audioStreamOnlyIndex = None, 0
+        audioFilters = []
+        if not self.subsOnly:
+            if self.aDownmix:
+                # downmixing depends on the channel count of the selected stream, not of any stream
+                audioStreams, audioStreamOnlyIndex = self.SelectAudioStream()
+                if int(audioStreams[audioStreamOnlyIndex].get('channels', 0)) > 2:
+                    audioFilters.append(AUDIO_DOWNMIX_FILTER)
+            audioFilters.extend(self.muteTimeList)
+        hasAudioFilter = len(audioFilters) > 0
+
         # if we're don't *have* to generate a new video file, don't
         # we need to generate a video file if any of the following are true:
         # - we were explicitly asked to re-encode
         # - we are hard-coding (burning) subs
         # - we are embedding a subtitle stream
-        # - we are not doing "subs only" or EDL mode and there more than zero mute sections
-        if (
-            self.reEncodeVideo
-            or self.reEncodeAudio
-            or self.hardCode
-            or self.embedSubs
-            or ((not self.subsOnly) and (len(self.muteTimeList) > 0))
-        ):
+        # - we are filtering audio (downmixing, or not "subs only"/EDL with mute sections)
+        if self.reEncodeVideo or self.reEncodeAudio or self.hardCode or self.embedSubs or hasAudioFilter:
+            # an empty clean subtitle file (no profanity and no --full-subs) can't be embedded or burned in
+            haveCleanSubs = os.path.isfile(self.cleanSubsFileSpec) and (os.path.getsize(self.cleanSubsFileSpec) > 0)
+
+            ffmpegCwd = None
             if self.reEncodeVideo or self.hardCode:
-                if self.hardCode and os.path.isfile(self.cleanSubsFileSpec):
-                    self.assSubsFileSpec = self.cleanSubsFileSpec + '.ass'
-                    subConvCmd = f"ffmpeg -hide_banner -nostats -loglevel error -y -i {self.cleanSubsFileSpec} {self.assSubsFileSpec}"
-                    subConvResult = delegator.run(subConvCmd, block=True)
-                    if (subConvResult.return_code == 0) and os.path.isfile(self.assSubsFileSpec):
-                        videoArgs = f"{self.vParams} -vf \"ass={self.assSubsFileSpec}\""
+                videoArgs = shlex.split(self.vParams)
+                if self.hardCode and haveCleanSubs:
+                    # convert to .ass in the temp directory and run ffmpeg from there, so the ass filter only
+                    # sees a bare temp file name (letters, digits, underscores) that needs no filtergraph escaping
+                    assFd, self.assSubsFileSpec = tempfile.mkstemp(suffix='.ass')
+                    os.close(assFd)
+                    subConvArgs = [
+                        'ffmpeg',
+                        '-hide_banner',
+                        '-nostats',
+                        '-loglevel',
+                        'error',
+                        '-y',
+                        '-i',
+                        self.cleanSubsFileSpec,
+                        self.assSubsFileSpec,
+                    ]
+                    subConvResult = RunProcess(subConvArgs)
+                    if (subConvResult.returncode == 0) and (os.path.getsize(self.assSubsFileSpec) > 0):
+                        ffmpegCwd = os.path.dirname(self.assSubsFileSpec)
+                        videoArgs.extend(['-vf', f'ass={os.path.basename(self.assSubsFileSpec)}'])
                     else:
-                        print(subConvCmd)
-                        print(subConvResult.err)
+                        print(shlex.join(subConvArgs))
+                        print(subConvResult.stderr)
                         raise ValueError(f'Could not process {self.cleanSubsFileSpec}')
+                # when encoding, leave out cover art (attached pictures are video streams in some containers)
+                videoMap = '0:V'
+            else:
+                videoArgs = ['-c:v', 'copy']
+                videoMap = '0:v'
+
+            if audioStreams is None:
+                audioStreams, audioStreamOnlyIndex = self.SelectAudioStream()
+            audioUnchangedMapArgs = []
+            for i in range(len(audioStreams)):
+                if i != audioStreamOnlyIndex:
+                    audioUnchangedMapArgs.extend(['-map', f'0:a:{i}'])
+
+            filterScriptFileSpec = None
+            if hasAudioFilter:
+                filterGraph = f'[0:a:{audioStreamOnlyIndex}]{",".join(audioFilters)}[a{audioStreamOnlyIndex}]'
+                if len(filterGraph) > FILTER_COMPLEX_INLINE_MAX:
+                    scriptFd, filterScriptFileSpec = tempfile.mkstemp(suffix='.txt')
+                    with os.fdopen(scriptFd, 'w', encoding='utf-8') as f:
+                        f.write(filterGraph)
+                    audioFilterArgs = [FFmpegFilterComplexFileOption(), filterScriptFileSpec]
                 else:
-                    videoArgs = self.vParams
+                    audioFilterArgs = ['-filter_complex', filterGraph]
+                audioMapArgs = ['-map', f'[a{audioStreamOnlyIndex}]']
             else:
-                videoArgs = "-c:v copy"
+                audioFilterArgs = []
+                audioMapArgs = ['-map', f'0:a:{audioStreamOnlyIndex}']
 
-            audioStreamOnlyIndex = 0
-            if audioStreams := GetAudioStreamsInfo(self.inputVidFileSpec).get('streams', []):
-                if len(audioStreams) > 0:
-                    if self.audioStreamIdx is None:
-                        if len(audioStreams) == 1:
-                            if 'index' in audioStreams[0]:
-                                self.audioStreamIdx = audioStreams[0]['index']
-                            else:
-                                raise ValueError(f'Could not determine audio stream index for {self.inputVidFileSpec}')
-                        else:
-                            raise ValueError(
-                                f'Multiple audio streams, specify audio stream index with --audio-stream-index'
-                            )
-                    elif any(stream.get('index', -1) == self.audioStreamIdx for stream in audioStreams):
-                        audioStreamOnlyIndex = next(
-                            (
-                                i
-                                for i, stream in enumerate(audioStreams)
-                                if stream.get('index', -1) == self.audioStreamIdx
-                            ),
-                            0,
-                        )
-                    else:
-                        raise ValueError(
-                            f'Audio stream index {self.audioStreamIdx} is invalid for {self.inputVidFileSpec}'
-                        )
-                else:
-                    raise ValueError(f'No audio streams found in {self.inputVidFileSpec}')
+            # the selected audio stream is always mapped first, so it is output audio stream 0
+            if (
+                os.path.splitext(self.inputVidFileSpec)[1].lower()
+                != os.path.splitext(self.outputVidFileSpec)[1].lower()
+            ):
+                # changing containers: a copied audio stream may not be supported by the new
+                # container, so encode every audio stream with the audio parameters
+                audioCodecArgs = shlex.split(self.aParams)
+            elif self.reEncodeAudio or hasAudioFilter:
+                # encode the selected stream, pass the rest through untouched
+                audioCodecArgs = ['-c:a', 'copy'] + shlex.split(QualifyAudioParams(self.aParams, 0))
             else:
-                raise ValueError(f'Could not determine audio streams in {self.inputVidFileSpec}')
-            self.aParams = re.sub(r"-c:a(\s+)", rf"-c:a:{str(audioStreamOnlyIndex)}\1", self.aParams)
-            audioUnchangedMapList = ' '.join(
-                f'-map 0:a:{i}' if i != audioStreamOnlyIndex else '' for i in range(len(audioStreams))
-            )
+                audioCodecArgs = ['-c:a', 'copy']
 
-            if self.aDownmix and HasAudioMoreThanStereo(self.inputVidFileSpec):
-                self.muteTimeList.insert(0, AUDIO_DOWNMIX_FILTER)
-            if (not self.subsOnly) and (len(self.muteTimeList) > 0):
-                audioFilter = f' -filter_complex "[0:a:{audioStreamOnlyIndex}]{",".join(self.muteTimeList)}[a{audioStreamOnlyIndex}]"'
+            if self.embedSubs and haveCleanSubs:
+                outFileExt = os.path.splitext(self.outputVidFileSpec)[1].lower()
+                subsInputArgs = ['-i', os.path.abspath(self.cleanSubsFileSpec)]
+                subsEmbedArgs = [
+                    '-map',
+                    '1:s',
+                    '-c:s',
+                    'mov_text' if outFileExt in ('.mp4', '.m4v', '.mov') else 'srt',
+                    '-disposition:s:0',
+                    'default',
+                    '-metadata:s:s:0',
+                    f'language={SplitLanguageIfForced(self.subsLang)[0]}',
+                ]
             else:
-                audioFilter = " "
-            if self.embedSubs and os.path.isfile(self.cleanSubsFileSpec):
-                outFileParts = os.path.splitext(self.outputVidFileSpec)
-                subsArgsInput = f" -i \"{self.cleanSubsFileSpec}\" "
-                subsArgsEmbed = f" -map 1:s -c:s {'mov_text' if outFileParts[1] == '.mp4' else 'srt'} -disposition:s:0 default -metadata:s:s:0 language={self.subsLang} "
-            else:
-                subsArgsInput = ""
-                subsArgsEmbed = " -sn "
+                subsInputArgs = []
+                subsEmbedArgs = ['-sn']
 
-            ffmpegCmd = (
-                f"ffmpeg -hide_banner -nostats -loglevel error -y {'' if self.threadsInput is None else ('-threads '+ str(int(self.threadsInput)))} -i \""
-                + self.inputVidFileSpec
-                + "\""
-                + subsArgsInput
-                + audioFilter
-                + f' -map 0:v -map "[a{audioStreamOnlyIndex}]" {audioUnchangedMapList} '
-                + subsArgsEmbed
+            # file paths are absolute because ffmpeg may run from the temp directory (see burning subs above)
+            ffmpegArgs = (
+                ['ffmpeg', '-hide_banner', '-nostats', '-loglevel', 'error', '-y']
+                + ([] if self.threadsInput is None else ['-threads', str(int(self.threadsInput))])
+                + ['-i', os.path.abspath(self.inputVidFileSpec)]
+                + subsInputArgs
+                + audioFilterArgs
+                + ['-map', videoMap]
+                + audioMapArgs
+                + audioUnchangedMapArgs
+                + subsEmbedArgs
                 + videoArgs
-                + f" {self.aParams} {'' if self.threadsEncoding is None else ('-threads '+ str(int(self.threadsEncoding)))} \""
-                + self.outputVidFileSpec
-                + "\""
+                + audioCodecArgs
+                + ([] if self.threadsEncoding is None else ['-threads', str(int(self.threadsEncoding))])
+                + [os.path.abspath(self.outputVidFileSpec)]
             )
-            ffmpegResult = delegator.run(ffmpegCmd, block=True)
-            if (ffmpegResult.return_code != 0) or (not os.path.isfile(self.outputVidFileSpec)):
-                print(ffmpegCmd)
-                print(ffmpegResult.err)
+            try:
+                ffmpegResult = RunProcess(ffmpegArgs, cwd=ffmpegCwd)
+            finally:
+                if filterScriptFileSpec and os.path.isfile(filterScriptFileSpec):
+                    os.remove(filterScriptFileSpec)
+            if (ffmpegResult.returncode != 0) or (not os.path.isfile(self.outputVidFileSpec)):
+                print(shlex.join(ffmpegArgs))
+                print(ffmpegResult.stderr)
                 raise ValueError(f'Could not process {self.inputVidFileSpec}')
         else:
             self.unalteredVideo = True
@@ -780,7 +917,7 @@ def RunCleanvid():
             '\n'.join(
                 [
                     f"{x['index']}: {x.get('codec_name', 'unknown codec')}, {x.get('sample_rate', 'unknown')} Hz, {x.get('channel_layout', 'unknown channel layout')}, {x.get('tags', {}).get('language', 'unknown language')}"
-                    for x in audioStreamsInfo.get("streams", [])
+                    for x in (audioStreamsInfo or {}).get("streams", [])
                 ]
             )
         )
